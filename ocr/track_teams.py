@@ -16,7 +16,8 @@ Run from the repo root:
     .venv\\Scripts\\python ocr\\track_teams.py [match_key ...]
     .venv\\Scripts\\python ocr\\track_teams.py --relabel <match_key>   # redo naming + video from saved JSON
 Writes ocr/data/track_teams/<match_key>.mp4 (labelled top view), <match_key>.json
-(evidence) and a few stills, then prints a summary.
+(evidence), a few stills, and crops/ (bumper text crops + labels for fine-tuning the
+reader), then prints a summary.
 """
 
 import itertools
@@ -39,6 +40,7 @@ import numpy as np  # noqa: E402
 # video only, from saved results) runs without loading torch or PaddleOCR.
 
 OUT_DIR = DATA_DIR / "track_teams"
+CROPS_DIR = OUT_DIR / "crops"  # <match_key>/<crop>.png + <match_key>.txt labels per match
 
 SPOT_FPS = 10.0           # spotter + tracker rate
 OCR_EVERY = 5             # read a robot's bumper on every 5th spotted frame -> 2 fps...
@@ -47,6 +49,28 @@ SURE_READS = 3            # reads of one team. A flat 2 fps gave a robot whose n
                           # hidden early few chances later: a bumper often faces the camera
                           # for well under a second while the robot turns.
 # Where the field and the overlays are on screen differs per event: see layouts.py.
+
+# Every distance in px below is for 1080p video. set_resolution() scales them to the video
+# being processed (720p broadcasts are common), so a 720p robot gets a proportionally sized
+# crop, enlarged more to keep its bumper digits the same size for the OCR models.
+REF_HEIGHT = 1080
+_scale = 1.0
+
+
+def set_resolution(frame_h: int) -> None:
+    global _scale
+    _scale = frame_h / REF_HEIGHT
+
+
+def px(v: float) -> float:
+    """A 1080p pixel distance at the current video's resolution."""
+    return v * _scale
+
+
+def crop_enlarge() -> float:
+    """How much robot crops are enlarged: CROP_SCALE at 1080p, more for smaller video."""
+    return CROP_SCALE / _scale
+
 
 # Bumper reading
 CROP_HALF = 110           # px around a robot dot; overhead robots are ~100 px across
@@ -57,6 +81,13 @@ RETRY_ANGLES = (90,)
 ATTACH_DIST = 85          # a text box belongs to the nearest robot dot within this many px
 MIN_LOGP_PER_CHAR = -1.0  # weaker reads match no team (measured: real >= -0.91, junk <= -1.53)
 CONFIDENT_PER_CHAR = -0.2  # reads at least this sure may split a track
+
+# Fine-tuning data: every accepted read's text crop is saved during a run. Once tracks are
+# named, crops whose read agrees with a track named decisively by reads are listed with that
+# team as their label, in PaddleOCR's recognition format -- free training data that includes
+# the blurry crops the reader only half managed, labelled by the rest of the track's reads.
+SAVE_CROPS = True
+TRUST_MARGIN = 4.0        # the track's read margin needed to trust its label (2 x MIN_MARGIN)
 
 # Naming tracks
 READ_FLOOR = -8.0         # cap how far a single read can count against a team
@@ -153,12 +184,12 @@ class Tracker:
         for t in active:
             # Seen last frame: normal motion gate. After missed frames: the robot has to
             # reappear near where it was lost.
-            gate = GATE_PX if i - t.last == 1 else REACQUIRE_DIST
+            gate = px(GATE_PX) if i - t.last == 1 else px(REACQUIRE_DIST)
             side = t.alliance()[0]
             for k, (x, y, cls, _) in enumerate(dots):
                 d = math.hypot(x - t.x, y - t.y)
                 if d <= gate:
-                    pairs.append((d + (OTHER_ALLIANCE_PENALTY if cls != side else 0), t.id, k))
+                    pairs.append((d + (px(OTHER_ALLIANCE_PENALTY) if cls != side else 0), t.id, k))
         pairs.sort()
         used_t, used_d, out = set(), set(), []
         for _, tid, k in pairs:
@@ -177,8 +208,8 @@ class Tracker:
             # dot is ended instead, so its identity can't carry over to another robot.
             jumpers = [(math.hypot(x - t.x, y - t.y), t.id) for t in active
                        if t.id not in used_t and not t.closed and i - t.last > 1
-                       and REACQUIRE_DIST < math.hypot(x - t.x, y - t.y)
-                       <= GATE_PX + OLD_GATE_PER_MISS * (i - t.last - 1)]
+                       and px(REACQUIRE_DIST) < math.hypot(x - t.x, y - t.y)
+                       <= px(GATE_PX) + px(OLD_GATE_PER_MISS) * (i - t.last - 1)]
             if jumpers:
                 self.tracks[min(jumpers)[1]].closed = True
                 self.jump_splits += 1
@@ -288,7 +319,7 @@ def split_ambiguous(tracks, reads, next_id=None) -> int:
     def near(t, frame, dot):
         """Is `dot` within DUP_DIST of t's dot at `frame`?"""
         x, y, _ = t.points[frame]
-        return math.hypot(x - dot[0], y - dot[1]) <= DUP_DIST
+        return math.hypot(x - dot[0], y - dot[1]) <= px(DUP_DIST)
 
     for tid in list(tracks):
         t = tracks[tid]
@@ -298,7 +329,7 @@ def split_ambiguous(tracks, reads, next_id=None) -> int:
             if b - a - 1 < AMBIG_MIN_MISS:
                 continue
             xb, yb, _ = t.points[b]
-            if any(o != tid and side_of[o] == side_of[tid] and math.hypot(xb - ox, yb - oy) <= AMBIG_DIST
+            if any(o != tid and side_of[o] == side_of[tid] and math.hypot(xb - ox, yb - oy) <= px(AMBIG_DIST)
                    for i in range(a - AMBIG_LOOKBACK, b + 1) for o, ox, oy in per_frame.get(i, [])):
                 cuts.append(b)
         # Merges: a same-alliance robot's track ends right on this track's dot. The dot is
@@ -373,10 +404,10 @@ def _find_texts(scorer, jobs, dots, angle):
     for (tid, _, (x0, y0)), img, inv, quads in zip(jobs, imgs, inverses, scorer.detect(imgs)):
         for q in quads:
             qc = q if inv is None else cv2.transform(q[None].astype(np.float32), inv)[0]
-            qf = qc / CROP_SCALE + (x0, y0)
+            qf = qc / crop_enlarge() + (x0, y0)
             cx, cy = qf.mean(axis=0)
             dist, nearest = min((math.hypot(cx - dx, cy - dy), dtid) for dtid, dx, dy in dots)
-            if nearest != tid or dist > ATTACH_DIST:
+            if nearest != tid or dist > px(ATTACH_DIST):
                 continue  # text on a neighbouring robot (or the field), not this one
             text_img = warp_quad(img, q)
             if text_img is not None:
@@ -385,14 +416,14 @@ def _find_texts(scorer, jobs, dots, angle):
 
 
 def _keep_best(scorer, found, teams, angle, best):
-    for (tid, _, qf), (text, _, logp) in zip(found, scorer.score([f[1] for f in found], teams)):
+    for (tid, _, qf), (text, _, logp, upright) in zip(found, scorer.score([f[1] for f in found], teams)):
         j = int(np.argmax(logp))
         per_char = float(logp[j]) / len(teams[j])
         if per_char < MIN_LOGP_PER_CHAR:
             continue
         if tid not in best or per_char > best[tid]["per_char"]:
             best[tid] = dict(track=tid, team=teams[j], text=text, per_char=per_char, angle=angle,
-                             logp=[float(v) for v in logp], quad=qf.round(1).tolist())
+                             logp=[float(v) for v in logp], quad=qf.round(1).tolist(), _img=upright)
 
 
 def read_bumpers(scorer, frame, tracked, teams, layout, only=None):
@@ -411,11 +442,11 @@ def read_bumpers(scorer, frame, tracked, teams, layout, only=None):
     for tid, (x, y, _, _) in tracked:
         if only is not None and tid not in only:
             continue
-        x0, y0 = int(max(0, x - CROP_HALF)), int(max(0, y - CROP_HALF))
-        x1, y1 = int(min(w, x + CROP_HALF)), int(min(top_h, y + CROP_HALF))
-        if x1 - x0 < 40 or y1 - y0 < 40:
+        x0, y0 = int(max(0, x - px(CROP_HALF))), int(max(0, y - px(CROP_HALF)))
+        x1, y1 = int(min(w, x + px(CROP_HALF))), int(min(top_h, y + px(CROP_HALF)))
+        if x1 - x0 < px(40) or y1 - y0 < px(40):
             continue
-        crop = cv2.resize(masked[y0:y1, x0:x1], None, fx=CROP_SCALE, fy=CROP_SCALE,
+        crop = cv2.resize(masked[y0:y1, x0:x1], None, fx=crop_enlarge(), fy=crop_enlarge(),
                           interpolation=cv2.INTER_CUBIC)
         jobs.append((tid, crop, (x0, y0)))
 
@@ -451,7 +482,7 @@ def dup_share(tracks) -> dict[int, float]:
     share = {}
     for t in tracks.values():
         close = sum(1 for i, (x, y, _) in t.points.items()
-                    if any(o != t.id and math.hypot(x - ox, y - oy) < DUP_DIST
+                    if any(o != t.id and math.hypot(x - ox, y - oy) < px(DUP_DIST)
                            for o, ox, oy in per_frame[i]))
         share[t.id] = close / len(t.points)
     return share
@@ -486,7 +517,7 @@ def assign_teams(tracks, reads, teams, alliance_of):
         if key not in apart_cache:
             pa, pb = tracks[a].points, tracks[b].points
             apart_cache[key] = sum(1 for i in pa.keys() & pb.keys()
-                                   if math.hypot(pa[i][0] - pb[i][0], pa[i][1] - pb[i][1]) > DUP_DIST)
+                                   if math.hypot(pa[i][0] - pb[i][0], pa[i][1] - pb[i][1]) > px(DUP_DIST))
         return apart_cache[key]
 
     def taken(tid, team):
@@ -513,10 +544,10 @@ def assign_teams(tracks, reads, teams, alliance_of):
             for o, ox, oy in per_frame.get(f, []):
                 if o in (tid, other) or side_of[o] != side_of[tid]:
                     continue
-                if math.hypot(x - ox, y - oy) > AMBIG_DIST:
+                if math.hypot(x - ox, y - oy) > px(AMBIG_DIST):
                     continue
                 now = tracks[o].points.get(i)
-                if now is not None and math.hypot(x - now[0], y - now[1]) > DUP_DIST:
+                if now is not None and math.hypot(x - now[0], y - now[1]) > px(DUP_DIST):
                     continue  # visibly a different robot at the hand-over
                 return False
         return True
@@ -531,7 +562,7 @@ def assign_teams(tracks, reads, teams, alliance_of):
         if side_of[p.id] != side_of[t.id] or not 0 <= t.first - p.last <= STITCH_GAP:
             return False
         (ax, ay, _), (bx, by, _) = p.points[p.last], t.points[t.first]
-        if math.hypot(ax - bx, ay - by) > STITCH_DIST or not lonely(t.id, p.id, t.first, bx, by):
+        if math.hypot(ax - bx, ay - by) > px(STITCH_DIST) or not lonely(t.id, p.id, t.first, bx, by):
             return False
         # Never pool pieces whose own reads already disagree about the team.
         if p.id in evidence and t.id in evidence:
@@ -605,11 +636,11 @@ def assign_teams(tracks, reads, teams, alliance_of):
         after = [o for o in named if 0 <= o.first - t.last <= gap]
         if before:
             b = max(before, key=lambda o: o.last)
-            if _speed(b.points[b.last], b.last, t.points[t.first], t.first) > MAX_SPEED_PX:
+            if _speed(b.points[b.last], b.last, t.points[t.first], t.first) > px(MAX_SPEED_PX):
                 return False
         if after:
             a = min(after, key=lambda o: o.first)
-            if _speed(t.points[t.last], t.last, a.points[a.first], a.first) > MAX_SPEED_PX:
+            if _speed(t.points[t.last], t.last, a.points[a.first], a.first) > px(MAX_SPEED_PX):
                 return False
         return True
 
@@ -658,7 +689,7 @@ def assign_teams(tracks, reads, teams, alliance_of):
                         a = min(after, key=lambda o: o.first)
                         speed = max(_speed(b.points[b.last], b.last, t.points[t.first], t.first),
                                     _speed(t.points[t.last], t.last, a.points[a.first], a.first))
-                        if speed <= MAX_SPEED_PX:
+                        if speed <= px(MAX_SPEED_PX):
                             fits.append((speed, team))
                 fits.sort()
                 # One team fits, or one fits clearly better: its robot was much nearer, both sides.
@@ -685,11 +716,11 @@ def assign_teams(tracks, reads, teams, alliance_of):
                         continue
                     if 0 <= t.first - p.last <= STITCH_GAP:   # p ends, t starts
                         (ax, ay, _), (bx, by, _) = p.points[p.last], t.points[t.first]
-                        if math.hypot(ax - bx, ay - by) <= STITCH_DIST and lonely(t.id, o, t.first, bx, by):
+                        if math.hypot(ax - bx, ay - by) <= px(STITCH_DIST) and lonely(t.id, o, t.first, bx, by):
                             fits.add(lab[0])
                     if 0 <= p.first - t.last <= STITCH_GAP:   # t ends, p starts
                         (ax, ay, _), (bx, by, _) = t.points[t.last], p.points[p.first]
-                        if math.hypot(ax - bx, ay - by) <= STITCH_DIST and lonely(t.id, o, t.last, ax, ay):
+                        if math.hypot(ax - bx, ay - by) <= px(STITCH_DIST) and lonely(t.id, o, t.last, ax, ay):
                             fits.add(lab[0])
                 if len(fits) == 1:
                     labels[t.id] = (fits.pop(), "stitch", 0.0)
@@ -730,7 +761,7 @@ def mark_noise(tracks, reads, labels, alliance_of) -> set[int]:
         surplus = 0
         for i, (x, y, _) in t.points.items():
             elsewhere = {labels[o][0] for o, ox, oy in per_frame[i]
-                         if o in labels and math.hypot(x - ox, y - oy) > DUP_DIST}
+                         if o in labels and math.hypot(x - ox, y - oy) > px(DUP_DIST)}
             surplus += need <= elsewhere
         if dup[t.id] > 0.5 or surplus / len(t.points) > 0.5:
             noise.add(t.id)
@@ -744,9 +775,10 @@ def draw_tag(img, x, y, text, color, highlight, no_go, placed=None):
     its dot by a line. `placed` collects the rectangles of labels already drawn this frame."""
     placed = placed if placed is not None else []
     h, w = img.shape[:2]
-    font, scale, thick = cv2.FONT_HERSHEY_SIMPLEX, 0.9, 2
+    font, scale, thick = cv2.FONT_HERSHEY_SIMPLEX, 0.9 * _scale, max(1, round(2 * _scale))
     (tw, th), _ = cv2.getTextSize(text, font, scale, thick)
-    bw, bh = tw + 12, th + 12
+    pad = round(px(6))
+    bw, bh = tw + 2 * pad, th + 2 * pad
     bx = int(min(max(x - bw // 2, 0), w - bw))
 
     def clear(top):
@@ -755,15 +787,16 @@ def draw_tag(img, x, y, text, color, highlight, no_go, placed=None):
             for x0, y0, x1, y1 in [*no_go, *placed])
 
     # Above first, then below, stepping further out when a neighbour's label is in the way.
-    spots = [s for k in (0, 40, 80)
-             for s in ((y - LABEL_RISE - bh - k, "above"), (y + LABEL_RISE + k, "below"))]
+    rise = round(px(LABEL_RISE))
+    spots = [s for k in (0, round(px(40)), round(px(80)))
+             for s in ((y - rise - bh - k, "above"), (y + rise + k, "below"))]
     for spot, side in spots:
         if clear(spot):
             top, anchor_y = spot, (spot + bh if side == "above" else spot)
             break
     else:  # robot sits under an overlay: hang the label just below that overlay
         under = [y1 for x0, y0, x1, y1 in no_go if bx < x1 and x0 < bx + bw]
-        top = min(h - bh, max(under, default=y) + 6)
+        top = min(h - bh, max(under, default=y) + pad)
         anchor_y = top
     anchor_x = int(min(max(x, bx + 4), bx + bw - 4))
     placed.append((bx, top, bx + bw, top + bh))
@@ -774,7 +807,7 @@ def draw_tag(img, x, y, text, color, highlight, no_go, placed=None):
     cv2.rectangle(img, (bx, top), (bx + bw, top + bh), color, -1)
     cv2.rectangle(img, (bx, top), (bx + bw, top + bh),
                   (0, 255, 255) if highlight else (255, 255, 255), 2)
-    cv2.putText(img, text, (bx + 6, top + th + 5), font, scale, (255, 255, 255), thick, cv2.LINE_AA)
+    cv2.putText(img, text, (bx + pad, top + th + pad - 1), font, scale, (255, 255, 255), thick, cv2.LINE_AA)
 
 
 def render(video, match_key, per_frame, tracks, labels, reads, alliance_of, layout, offset=0, limit=None):
@@ -797,7 +830,7 @@ def render(video, match_key, per_frame, tracks, labels, reads, alliance_of, layo
         for tid, x, y in entries:
             y -= v0  # frame coordinates -> view coordinates
             team, how, _ = labels.get(tid, (None, None, None))
-            if any(math.hypot(x - dx, y - dy) < DUP_DIST and (team is None or dt == team)
+            if any(math.hypot(x - dx, y - dy) < px(DUP_DIST) and (team is None or dt == team)
                    for dt, dx, dy in drawn):
                 continue
             drawn.append((team, x, y))
@@ -843,7 +876,7 @@ def summarize(match_key, stats, tracks, n_noise, noise_frames, reads, labels, pe
                  for a in range(len(lst)) for b in range(a + 1, len(lst))
                  if lst[a][0] in labels and lst[b][0] in labels
                  and labels[lst[a][0]][0] == labels[lst[b][0]][0]
-                 and math.hypot(lst[a][1] - lst[b][1], lst[a][2] - lst[b][2]) > DUP_DIST)
+                 and math.hypot(lst[a][1] - lst[b][1], lst[a][2] - lst[b][2]) > px(DUP_DIST))
     angles = Counter(r["angle"] for r in reads)
 
     print(f"\n{match_key}: {n_frames} frames @ {SPOT_FPS:g} fps, {len(tracks)} tracks "
@@ -853,7 +886,7 @@ def summarize(match_key, stats, tracks, n_noise, noise_frames, reads, labels, pe
           f"({stats.get('minutes', '?')} min)")
     print(f"  spotter noise dropped: {n_noise} tracks, {noise_frames} dots (second dots on a robot, "
           f"or a 4th robot of an alliance)")
-    print(f"  reads by crop rotation: " + ", ".join(f"{a}°: {n}" for a, n in sorted(angles.items())))
+    print("  reads by crop rotation: " + ", ".join(f"{a}°: {n}" for a, n in sorted(angles.items())))
     print(f"  robot-frames labelled: {(total - how['unknown']) / total:.1%} "
           f"(by bumper reads {how['read'] / total:.1%}, by elimination {how['elim'] / total:.1%}, "
           f"bridged {how['bridge'] / total:.1%}, stitched {how['stitch'] / total:.1%}, "
@@ -895,7 +928,6 @@ def battery_problem() -> str | None:
 
 def run_match(match_key, video, alliances, spotter, scorer):
     teams = alliances["red"] + alliances["blue"]
-    alliance_of = {t: side for side, ts in alliances.items() for t in ts}
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     layout = layout_for(match_key)
@@ -907,6 +939,8 @@ def run_match(match_key, video, alliances, spotter, scorer):
         if n_frames % BATTERY_CHECK_EVERY == 0 and (problem := battery_problem()):
             sys.exit(f"{match_key}: stopped at {t:.0f}s of video, {problem}")
         h, w = frame.shape[:2]
+        if i == 0:
+            set_resolution(h)
         dots = [d for d in spotter(frame) if layout.keeps(d[0], d[1], w, h)]
         tracked = tracker.update(i, dots)
         # Robots already read confidently stay at 2 fps (enough to catch a track swapping
@@ -917,7 +951,13 @@ def run_match(match_key, video, alliances, spotter, scorer):
         if due:
             n_crops += len(due)
             for r in read_bumpers(scorer, frame, tracked, teams, layout, only=due):
-                reads.append({**r, "frame": i})
+                upright = r.pop("_img")
+                r = {**r, "frame": i}
+                if SAVE_CROPS:
+                    r["crop"] = f"{match_key}/f{i:05d}_t{r['track']}.png"
+                    (CROPS_DIR / r["crop"]).parent.mkdir(parents=True, exist_ok=True)
+                    cv2.imwrite(str(CROPS_DIR / r["crop"]), upright)
+                reads.append(r)
                 if r["per_char"] > CONFIDENT_PER_CHAR:
                     sure[r["track"]][r["team"]] += 1
         if n_frames % 300 == 0:
@@ -931,24 +971,62 @@ def run_match(match_key, video, alliances, spotter, scorer):
     finish(match_key, video, alliances, tracks, reads, stats)
 
 
+def training_crops(reads, labels) -> list[tuple[str, str]]:
+    """(crop path, team) for reads that agree with a track named decisively by reads."""
+    out = []
+    for r in reads:
+        lab = labels.get(r["track"])
+        if ("crop" in r and lab is not None and lab[1] == "read" and lab[2] >= TRUST_MARGIN
+                and r["team"] == lab[0]):
+            out.append((r["crop"], lab[0]))
+    return sorted(out)
+
+
+def write_training_crops(match_key, reads, labels):
+    """crops/<match_key>.txt: "<crop path>\t<team>" per line, PaddleOCR recognition format with
+    crops/ as the data dir. Concatenate the per-match files to build a training list."""
+    pairs = training_crops(reads, labels)
+    if pairs and (CROPS_DIR / match_key).is_dir():
+        (CROPS_DIR / f"{match_key}.txt").write_text("".join(f"{c}\t{t}\n" for c, t in pairs))
+
+
+def video_size(video) -> tuple[int, int]:
+    cap = cv2.VideoCapture(str(video))
+    w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    cap.release()
+    return w, h
+
+
+def name_tracks(match_key, alliances, tracks, reads, w, h):
+    """Everything between tracking and drawing: cut ambiguous tracks, name them, find noise.
+
+    Mutates `tracks` (adds the cut pieces) and the reads' track ids. Returns
+    (labels, noise, number of ambiguity cuts). score_teams.py calls this to re-score a
+    saved run under different settings without touching the video.
+    """
+    teams = alliances["red"] + alliances["blue"]
+    alliance_of = {t: side for side, ts in alliances.items() for t in ts}
+    layout = layout_for(match_key)
+    set_resolution(h)
+    # Tracks saved before the current field outline: drop those that live off the field.
+    outside = {tid for tid, t in tracks.items()
+               if sum(not layout.in_field(x, y, w, h) for x, y, _ in t.points.values()) > len(t.points) / 2}
+    inside = {tid: t for tid, t in tracks.items() if tid not in outside}
+    n_cuts = split_ambiguous(inside, reads, next_id=max(tracks) + 1)
+    labels = assign_teams(inside, reads, teams, alliance_of)
+    noise = mark_noise(inside, reads, labels, alliance_of) | outside
+    tracks.update(inside)  # keep the pieces split_ambiguous created
+    return labels, noise, n_cuts
+
+
 def finish(match_key, video, alliances, tracks, reads, stats, offset=0, limit=None):
     """Name the tracks, drop spotter noise, render the video, save evidence, print the summary."""
     teams = alliances["red"] + alliances["blue"]
     alliance_of = {t: side for side, ts in alliances.items() for t in ts}
     layout = layout_for(match_key)
-    cap = cv2.VideoCapture(str(video))
-    w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    cap.release()
-    # Tracks saved before the current field outline: drop those that live off the field.
-    outside = {tid for tid, t in tracks.items()
-               if sum(not layout.in_field(x, y, w, h) for x, y, _ in t.points.values()) > len(t.points) / 2}
-    tracks_all = tracks
-    tracks = {tid: t for tid, t in tracks_all.items() if tid not in outside}
-    stats["ambiguity_splits"] = split_ambiguous(tracks, reads, next_id=max(tracks_all) + 1)
-    labels = assign_teams(tracks, reads, teams, alliance_of)
-    noise = mark_noise(tracks, reads, labels, alliance_of) | outside
-    tracks_all.update(tracks)  # keep the pieces split_ambiguous created
-    tracks = tracks_all
+    w, h = video_size(video)
+    labels, noise, stats["ambiguity_splits"] = name_tracks(match_key, alliances, tracks, reads, w, h)
+    write_training_crops(match_key, reads, labels)
     shown = {tid: t for tid, t in tracks.items() if tid not in noise}
     per_frame = frames_index(shown)
     out_mp4, stats["n_frames"] = render(video, match_key, per_frame, shown, labels, reads,
@@ -958,6 +1036,7 @@ def finish(match_key, video, alliances, tracks, reads, stats, offset=0, limit=No
         "teams": alliances,
         "layout": layout.name,
         "video": str(video),
+        "size": [w, h],
         "offset": offset,
         "stats": stats,
         "labels": {str(tid): list(lab) for tid, lab in labels.items()},
@@ -973,15 +1052,21 @@ def finish(match_key, video, alliances, tracks, reads, stats, offset=0, limit=No
               teams, alliance_of, out_mp4)
 
 
-def relabel(match_key):
-    """Redo naming, noise filtering and the video from a saved run, without any OCR."""
-    d = json.loads((OUT_DIR / f"{match_key}.json").read_text())
+def load_tracks(d) -> dict[int, Track]:
+    """Tracks from a saved run's JSON."""
     tracks = {}
     for tid, td in d["tracks"].items():
         t = Track(int(tid), td["first"])
         for i, (x, y, side) in sorted(td["xy"].items(), key=lambda kv: int(kv[0])):
             t.add(int(i), x, y, side)
         tracks[t.id] = t
+    return tracks
+
+
+def relabel(match_key):
+    """Redo naming, noise filtering and the video from a saved run, without any OCR."""
+    d = json.loads((OUT_DIR / f"{match_key}.json").read_text())
+    tracks = load_tracks(d)
     if "video" in d:
         video = Path(d["video"])
     else:

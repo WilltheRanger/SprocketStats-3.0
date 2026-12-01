@@ -246,6 +246,40 @@ class Naming(unittest.TestCase):
         self.assertNotIn(4, tt.mark_noise(tracks, reads, labels, ALLIANCE_OF))
 
 
+class TrainingCrops(unittest.TestCase):
+    def test_only_reads_backed_by_a_decisive_track(self):
+        reads = [dict(track=1, team="1111", crop="a.png"),    # agrees with a decisive track
+                 dict(track=1, team="2222", crop="b.png"),    # disagrees with it: a misread
+                 dict(track=2, team="3333", crop="c.png"),    # track named, but only just
+                 dict(track=3, team="4444", crop="d.png"),    # track named by elimination
+                 dict(track=1, team="1111")]                  # no crop saved
+        labels = {1: ("1111", "read", 12.0), 2: ("3333", "read", 2.5), 3: ("4444", "elim", 0.0)}
+        self.assertEqual(tt.training_crops(reads, labels), [("a.png", "1111")])
+
+
+class Resolution(unittest.TestCase):
+    def tearDown(self):
+        tt.set_resolution(1080)
+
+    def test_720p_is_the_1080p_scene_scaled(self):
+        # The same motion at 720p is 2/3 the pixels; it must track the same way.
+        for h, step in ((1080, 60), (720, 40)):
+            tt.set_resolution(h)
+            tr = tt.Tracker()
+            tr.update(0, [(100, 100, "red", 0.9)])
+            tr.update(1, [(100 + step, 100, "red", 0.9)])
+            self.assertEqual(len(tr.tracks), 1, h)
+        tt.set_resolution(720)
+        tr = tt.Tracker()
+        tr.update(0, [(100, 100, "red", 0.9)])
+        tr.update(1, [(160, 100, "red", 0.9)])   # 60 px at 720p = 90 px at 1080p: too far
+        self.assertEqual(len(tr.tracks), 2)
+
+    def test_crops_cover_the_same_scene_and_digits_end_up_the_same_size(self):
+        tt.set_resolution(720)
+        self.assertAlmostEqual(tt.px(tt.CROP_HALF) * 2 * tt.crop_enlarge(), 2 * tt.CROP_HALF * tt.CROP_SCALE)
+
+
 class Power(unittest.TestCase):
     def check(self, battery):
         from unittest import mock

@@ -93,7 +93,8 @@ class TeamScorer:
         return [np.asarray(r["dt_polys"], dtype=float).reshape(-1, 4, 2) for r in self.det.predict(crops)]
 
     def score(self, text_crops, teams: list[str]) -> list[tuple[str, float, np.ndarray]]:
-        """For each straightened text crop: (free_read, free_score, log P(team | crop) per team).
+        """For each straightened text crop: (free_read, free_score, log P(team | crop) per team,
+        the crop turned the way up it read best).
 
         Upside-down text is handled by also scoring the crop rotated 180 degrees and
         keeping the better orientation per team.
@@ -122,5 +123,5 @@ class TeamScorer:
             a, b = scores[2 * k], scores[2 * k + 1]
             best_side = 2 * k if a.max() >= b.max() else 2 * k + 1
             r = results[best_side]
-            out.append((r["rec_text"], float(r["rec_score"]), np.maximum(a, b)))
+            out.append((r["rec_text"], float(r["rec_score"]), np.maximum(a, b), imgs[best_side]))
         return out
