@@ -7,6 +7,8 @@ Extract per-robot quantitative data from FRC match video, automatically.
 > `IDEAS.md`, labelled unconfirmed. Design text here is not a build order: ask
 > before building toward anything that isn't built yet.
 
+New to the repo? Start with the visual guide in [`docs/LEARNING.md`](docs/LEARNING.md).
+
 ---
 
 ## 1. Two programs
