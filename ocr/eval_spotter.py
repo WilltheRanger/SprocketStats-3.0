@@ -7,6 +7,7 @@ seed and val_frac), so the frames were never trained on. Needs the labelled imag
     .venv\\Scripts\\python ocr\\eval_spotter.py                  # held-out matches
     .venv\\Scripts\\python ocr\\eval_spotter.py --season 2026    # only 2026 frames
     .venv\\Scripts\\python ocr\\eval_spotter.py --all            # every frame (optimistic: incl. training)
+    .venv\\Scripts\\python ocr\\eval_spotter.py --all --audit    # list labels the model strongly disputes
 
 Variants:
   old        hrnet/model.py decode_peaks: integer peaks, alliances decoded independently
@@ -36,6 +37,7 @@ from spotter import REPO_ROOT, RobotSpotter, _load_hrnet_module, decode
 
 HRNET = REPO_ROOT / "hrnet"
 THRESHOLDS = [0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.6]
+SURE, UNSURE = 0.6, 0.15  # audit: model confident / model sees (almost) nothing
 
 
 def load_split():
@@ -80,6 +82,38 @@ def match(dets, gts, ignore, tol):
     return tp, fp, fn, dists
 
 
+def audit(frame_path, rec, prob, W, H, spotter, tol):
+    """Labels the model strongly disputes, as printable lines.
+
+    swapped?   labelled one alliance, the model is sure it's the other (and not this one)
+    missing?   the model is sure of a robot no label is near
+    In a sample of 8 labelled frames, 2024lake_qm22 frame_000020 had all six main-view
+    robots' alliances swapped -- the model was right, and the label taught it the opposite.
+    """
+    s, (ih, iw) = spotter.hm["output_stride"], spotter.hm["input_size"]
+    ch_of = {c: i for i, c in enumerate(spotter.classes)}
+    out = []
+
+    def peak(c, x, y):
+        hx, hy = int(x * iw / W / s), int(y * ih / H / s)
+        return float(prob[c, max(0, hy - 2):hy + 3, max(0, hx - 2):hx + 3].max())
+
+    for q in rec["points"]:
+        c = ch_of.get(q["cls"])
+        if c is None:
+            continue
+        own, other = peak(c, q["x_px"], q["y_px"]), peak(1 - c, q["x_px"], q["y_px"])
+        if other >= SURE and own <= UNSURE:
+            out.append(f"swapped?  labelled {q['cls']:<4} at ({q['x_px']:.0f},{q['y_px']:.0f}): "
+                       f"model {spotter.classes[1 - c]} {other:.2f}, {q['cls']} {own:.2f}")
+    labelled = [(q["x_px"], q["y_px"]) for q in rec["points"]]
+    for x, y, c, score in decode(prob, SURE, spotter.hm["nms_kernel"], spotter.hm["max_instances"]):
+        fx, fy = x * s * W / iw, y * s * H / ih
+        if not any(math.hypot(fx - lx, fy - ly) <= tol for lx, ly in labelled):
+            out.append(f"missing?  model {spotter.classes[c]} {score:.2f} at ({fx:.0f},{fy:.0f}), no label near")
+    return [f"{rec.get('match', '?')} {frame_path.name}: {line}" for line in out]
+
+
 def prf(tp, fp, fn):
     p, r = tp / max(tp + fp, 1), tp / max(tp + fn, 1)
     return p, r, 2 * p * r / max(p + r, 1e-9)
@@ -92,6 +126,8 @@ def main():
     ap.add_argument("--season", type=int, default=None)
     ap.add_argument("--all", action="store_true", help="every frame, not just the held-out matches")
     ap.add_argument("--tol", type=float, default=0.02, help="match radius, fraction of image diagonal")
+    ap.add_argument("--audit", action="store_true",
+                    help="also list labels the model strongly disputes (swapped alliance, missed robot)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
@@ -123,6 +159,7 @@ def main():
 
     variants = ("old", "new", "new+flip")
     tally = {(v, t): [0, 0, 0, [], 0, 0, 0, 0] for v in variants for t in THRESHOLDS}
+    disputes = []
     for r, path in frames:
         img = cv2.imread(str(path))
         H, W = img.shape[:2]
@@ -131,6 +168,8 @@ def main():
         ignore = [(p["x_px"], p["y_px"]) for p in r["points"] if p["cls"] not in ch_of]
         plain, flipped = spotter.heatmaps(img)
         averaged = (plain + flipped) / 2
+        if args.audit:
+            disputes += audit(path, r, averaged, W, H, spotter, tol)
         for t in THRESHOLDS:
             for v in variants:
                 if v == "old":
@@ -160,6 +199,10 @@ def main():
             print(f"{v:<9} {t:>6.2f} {p:6.3f} {rc:6.3f} {f1:6.3f} {prf(atp, afp, afn)[2]:6.3f} "
                   f"{(np.mean(d) if d else float('nan')):7.1f} {dbl:>4}  {tag.strip()}")
     print("\nIf new+flip's best threshold beats the config one, set PEAK_THRESHOLD in ocr/spotter.py.")
+    if args.audit:
+        print(f"\n{len(disputes)} disputed labels (check each in Label Studio; fix the real errors, retrain):")
+        for line in disputes:
+            print("  " + line)
 
 
 if __name__ == "__main__":
