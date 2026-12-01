@@ -1,0 +1,166 @@
+"""Measure the robot spotter on labelled frames: old decoding vs the new one, and the best threshold.
+
+Uses the HRNet trainer's own validation split (hrnet/pipeline/02_train.py match_split, same
+seed and val_frac), so the frames were never trained on. Needs the labelled images locally
+(hrnet/data/frc/images, as mirrored by hrnet/pipeline/01_pull.py).
+
+    .venv\\Scripts\\python ocr\\eval_spotter.py                  # held-out matches
+    .venv\\Scripts\\python ocr\\eval_spotter.py --season 2026    # only 2026 frames
+    .venv\\Scripts\\python ocr\\eval_spotter.py --all            # every frame (optimistic: incl. training)
+
+Variants:
+  old        hrnet/model.py decode_peaks: integer peaks, alliances decoded independently
+  new        ocr/spotter.py decode: sub-pixel peaks, one dot per robot across alliances
+  new+flip   the same on the average of the frame's and its mirror's heatmaps (what runs now)
+
+A detection is correct if it is the same alliance and within --tol of the image diagonal
+(2%, as in training) of a labelled robot, matched one-to-one. Detections on robots labelled
+"unknown"/"climbing" are ignored, as training ignores them. Columns: P/R/F1 per alliance,
+aF1 ignoring alliance, err = mean px distance of correct detections, dbl = dots of both
+alliances on one robot (each one spurious).
+"""
+
+import argparse
+import importlib.util
+import json
+import math
+import sys
+from pathlib import PureWindowsPath
+
+import cv2
+import numpy as np
+import torch
+from scipy.optimize import linear_sum_assignment
+
+from spotter import REPO_ROOT, RobotSpotter, _load_hrnet_module, decode
+
+HRNET = REPO_ROOT / "hrnet"
+THRESHOLDS = [0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.6]
+
+
+def load_split():
+    spec = importlib.util.spec_from_file_location("hrnet_train", HRNET / "pipeline" / "02_train.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def local_image(raw, root):
+    """Manifest paths are absolute on the labelling machine (and predate the HRNet-W32 ->
+    hrnet rename): keep the part after .../data/frc/images/ and re-root it."""
+    parts = PureWindowsPath(raw).parts if "\\" in raw else raw.split("/")
+    lower = [p.lower() for p in parts]
+    for i in range(len(parts) - 1, 0, -1):
+        if lower[i] == "images" and lower[i - 1] == "frc":
+            return root.joinpath(*parts[i + 1:])
+    return root / parts[-1]
+
+
+def match(dets, gts, ignore, tol):
+    """dets/gts: [(x, y, ch)]. Returns (tp, fp, fn, matched distances)."""
+    tp = fp = fn = 0
+    dists = []
+    for c in {d[2] for d in dets} | {g[2] for g in gts}:
+        P = [d for d in dets if d[2] == c]
+        G = [g for g in gts if g[2] == c]
+        if P and G:
+            cost = np.array([[math.hypot(g[0] - p[0], g[1] - p[1]) for p in P] for g in G])
+            ri, ci = linear_sum_assignment(cost)
+            hit = [(i, j) for i, j in zip(ri, ci) if cost[i, j] <= tol]
+            used = {j for _, j in hit}
+            dists += [cost[i, j] for i, j in hit]
+            tp += len(hit)
+            fn += len(G) - len(hit)
+        else:
+            used = set()
+            fn += len(G)
+        # Unmatched detections on an "unknown"/"climbing" robot are neither right nor wrong.
+        fp += sum(1 for j, p in enumerate(P) if j not in used
+                  and not any(math.hypot(p[0] - u[0], p[1] - u[1]) <= tol for u in ignore))
+    return tp, fp, fn, dists
+
+
+def prf(tp, fp, fn):
+    p, r = tp / max(tp + fp, 1), tp / max(tp + fn, 1)
+    return p, r, 2 * p * r / max(p + r, 1e-9)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--manifest", default=str(HRNET / "data" / "frc" / "exports" / "manifest.jsonl"))
+    ap.add_argument("--images", default=str(HRNET / "data" / "frc" / "images"))
+    ap.add_argument("--season", type=int, default=None)
+    ap.add_argument("--all", action="store_true", help="every frame, not just the held-out matches")
+    ap.add_argument("--tol", type=float, default=0.02, help="match radius, fraction of image diagonal")
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = ap.parse_args()
+
+    from pathlib import Path
+    root = Path(args.images)
+    records = [json.loads(line) for line in open(args.manifest)]
+    if not args.all:
+        tr = load_split()
+        _, records = tr.match_split(records, val_frac=tr.T.get("val_frac", 0.15), seed=tr.T["seed"])
+    if args.season:
+        records = [r for r in records if r.get("season") == args.season]
+    frames = []
+    for r in records:
+        path = local_image(r["image"], root)
+        if path.exists():
+            frames.append((r, path))
+    missing = len(records) - len(frames)
+    if not frames:
+        sys.exit(f"None of {len(records)} frames found under {root}. Pull the images first "
+                 f"(hrnet/pipeline/01_pull.py) or pass --images.")
+    print(f"{len(frames)} frames" + (f" ({missing} missing locally, skipped)" if missing else "")
+          + (" -- ALL frames, includes training data" if args.all else " from held-out matches"))
+
+    spotter = RobotSpotter(device=args.device, flip_tta=True)
+    hr = _load_hrnet_module()
+    hm = spotter.hm
+    s, (ih, iw) = hm["output_stride"], hm["input_size"]
+    ch_of = {c: i for i, c in enumerate(spotter.classes)}
+
+    variants = ("old", "new", "new+flip")
+    tally = {(v, t): [0, 0, 0, [], 0, 0, 0, 0] for v in variants for t in THRESHOLDS}
+    for r, path in frames:
+        img = cv2.imread(str(path))
+        H, W = img.shape[:2]
+        tol = args.tol * math.hypot(W, H)
+        gts = [(p["x_px"], p["y_px"], ch_of[p["cls"]]) for p in r["points"] if p["cls"] in ch_of]
+        ignore = [(p["x_px"], p["y_px"]) for p in r["points"] if p["cls"] not in ch_of]
+        plain, flipped = spotter.heatmaps(img)
+        averaged = (plain + flipped) / 2
+        for t in THRESHOLDS:
+            for v in variants:
+                if v == "old":
+                    logits = torch.logit(plain[None].clamp(1e-6, 1 - 1e-6))
+                    raw = hr.decode_peaks(logits, t, hm["nms_kernel"], hm["max_instances"])[0]
+                else:
+                    raw = decode(plain if v == "new" else averaged, t, hm["nms_kernel"], hm["max_instances"])
+                dets = [(x * s * W / iw, y * s * H / ih, c) for x, y, c, _ in raw]
+                tp, fp, fn, d = match(dets, gts, ignore, tol)
+                atp, afp, afn, _ = match([(x, y, 0) for x, y, _ in dets], [(x, y, 0) for x, y, _ in gts],
+                                         ignore, tol)
+                dbl = sum(1 for i, a in enumerate(dets) for b in dets[i + 1:]
+                          if a[2] != b[2] and math.hypot(a[0] - b[0], a[1] - b[1]) < tol)
+                acc = tally[(v, t)]
+                acc[0] += tp; acc[1] += fp; acc[2] += fn; acc[3] += d
+                acc[4] += atp; acc[5] += afp; acc[6] += afn; acc[7] += dbl
+
+    cfg_t = hm["peak_threshold"]
+    print(f"\n{'variant':<9} {'thresh':>6} {'P':>6} {'R':>6} {'F1':>6} {'aF1':>6} {'err px':>7} {'dbl':>4}")
+    for v in variants:
+        rows = {t: tally[(v, t)] for t in THRESHOLDS}
+        best = max(THRESHOLDS, key=lambda t: prf(*rows[t][:3])[2])
+        for t in sorted({cfg_t, best}) if cfg_t in rows else [best]:
+            tp, fp, fn, d, atp, afp, afn, dbl = rows[t]
+            p, rc, f1 = prf(tp, fp, fn)
+            tag = ("config" if t == cfg_t else "") + (" best" if t == best else "")
+            print(f"{v:<9} {t:>6.2f} {p:6.3f} {rc:6.3f} {f1:6.3f} {prf(atp, afp, afn)[2]:6.3f} "
+                  f"{(np.mean(d) if d else float('nan')):7.1f} {dbl:>4}  {tag.strip()}")
+    print("\nIf new+flip's best threshold beats the config one, set PEAK_THRESHOLD in ocr/spotter.py.")
+
+
+if __name__ == "__main__":
+    main()

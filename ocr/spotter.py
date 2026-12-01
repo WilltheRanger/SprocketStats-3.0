@@ -16,6 +16,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 HRNET_MODEL_PY = REPO_ROOT / "hrnet" / "model.py"
 DEFAULT_CKPT = REPO_ROOT / "hrnet" / "data" / "frc" / "checkpoints" / "best.pt"
 
+# Peak threshold for the spotter; None = the checkpoint's saved heatmap.peak_threshold.
+# Tune it with eval_spotter.py: flip averaging smooths peaks, so its best value can differ.
+PEAK_THRESHOLD = None
 CROSS_NMS = 2  # heatmap px: a weaker peak of the other alliance this close is the same robot
 
 
@@ -88,7 +91,9 @@ class RobotSpotter:
         hr = _load_hrnet_module()
         ck = torch.load(ckpt, map_location=device, weights_only=False)  # the repo's own checkpoint
         cfg = ck["cfg"]  # trust the checkpoint's saved config over hrnet/config.yaml (they can drift)
-        self.hm = cfg["heatmap"]
+        self.hm = dict(cfg["heatmap"])
+        if PEAK_THRESHOLD is not None:
+            self.hm["peak_threshold"] = PEAK_THRESHOLD
         self.classes = list(hr.CLASSES)
         # Flip test-time augmentation: also run the mirrored frame and average the two
         # heatmaps. The model was trained with random horizontal flips, so both views are
@@ -115,18 +120,30 @@ class RobotSpotter:
         torch.backends.cudnn.benchmark = False
 
     @torch.no_grad()
-    def __call__(self, frame_bgr) -> list[tuple[float, float, str, float]]:
-        """Robots in one frame as [(x, y, alliance, score)] in frame pixels."""
-        H, W = frame_bgr.shape[:2]
+    def heatmaps(self, frame_bgr):
+        """(plain, flipped-back) [C, h, w] probability heatmaps on the CPU; flipped-back is
+        None without flip TTA. Split out so eval_spotter.py can decode them many ways."""
         ih, iw = self.hm["input_size"]
         rgb = cv2.cvtColor(cv2.resize(frame_bgr, (iw, ih)), cv2.COLOR_BGR2RGB)
         x = torch.from_numpy(rgb).to(self.device).permute(2, 0, 1).float() / 255.0
         x = (x - self.mean) / self.std
-        prob = torch.sigmoid(self.net(x[None]))[0]
-        if self.flip_tta:
-            flipped = torch.sigmoid(self.net(x.flip(-1)[None]))[0]
-            prob = (prob + flip_back(flipped, iw, self.hm["output_stride"])) / 2
-        dets = decode(prob.float().cpu(), self.hm["peak_threshold"],
-                      self.hm["nms_kernel"], self.hm["max_instances"])
+        prob = torch.sigmoid(self.net(x[None]))[0].float().cpu()
+        if not self.flip_tta:
+            return prob, None
+        flipped = torch.sigmoid(self.net(x.flip(-1)[None]))[0].float().cpu()
+        return prob, flip_back(flipped, iw, self.hm["output_stride"])
+
+    def to_frame(self, dets, frame_shape):
+        """Heatmap-px detections -> [(x, y, alliance, score)] in frame pixels."""
+        H, W = frame_shape[:2]
+        ih, iw = self.hm["input_size"]
         s = self.hm["output_stride"]
         return [(xh * s * W / iw, yh * s * H / ih, self.classes[c], p) for xh, yh, c, p in dets]
+
+    def __call__(self, frame_bgr) -> list[tuple[float, float, str, float]]:
+        """Robots in one frame as [(x, y, alliance, score)] in frame pixels."""
+        prob, flipped = self.heatmaps(frame_bgr)
+        if flipped is not None:
+            prob = (prob + flipped) / 2
+        dets = decode(prob, self.hm["peak_threshold"], self.hm["nms_kernel"], self.hm["max_instances"])
+        return self.to_frame(dets, frame_bgr.shape)

@@ -9,6 +9,7 @@ import unittest
 import numpy as np
 import torch
 
+from eval_spotter import match
 from spotter import decode, flip_back
 
 SIGMA = 2.5  # hrnet/config.yaml heatmap.sigma: the peak shape the model was trained on
@@ -56,6 +57,21 @@ class Decode(unittest.TestCase):
         (x0, _, _, _), = decode(direct, 0.35, 5, 20)
         (x1, _, _, _), = decode(flip_back(mirrored[None], in_w, stride)[0], 0.35, 5, 20)
         self.assertAlmostEqual(x1, x0, delta=0.1)
+
+
+class EvalMatching(unittest.TestCase):
+    def test_one_to_one_within_tolerance(self):
+        gts = [(100, 100, 0), (300, 100, 1)]
+        dets = [(105, 100, 0), (110, 100, 0), (300, 100, 0), (900, 900, 1)]
+        tp, fp, fn, d = match(dets, gts, [], tol=40)
+        # (105,100) hits blue; its twin is a false positive; the blue dot on the red robot
+        # and the stray red dot are false positives; the red robot is missed.
+        self.assertEqual((tp, fp, fn), (1, 3, 1))
+        self.assertAlmostEqual(d[0], 5.0)
+
+    def test_dots_on_unlabelled_robots_are_ignored(self):
+        tp, fp, fn, _ = match([(500, 500, 1)], [], [(510, 500)], tol=40)
+        self.assertEqual((tp, fp, fn), (0, 0, 0))
 
 
 if __name__ == "__main__":
