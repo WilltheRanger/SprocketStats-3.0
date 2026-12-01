@@ -200,11 +200,27 @@ class Tracker:
         return tail
 
 
+def per_bin(reads):
+    """Each track's best read (highest per_char) per OCR_EVERY-frame bin.
+
+    Robots not yet read confidently are read at 5 fps, but reads 0.2 s apart share their
+    blur and angle: a misread held for 0.4 s would count as three independent reads. One
+    read per 0.5 s bin keeps the evidence scale of the original 2 fps runs.
+    """
+    best = {}
+    for r in reads:
+        key = (r["track"], r["frame"] // OCR_EVERY)
+        if key not in best or r["per_char"] > best[key]["per_char"]:
+            best[key] = r
+    return list(best.values())
+
+
 def split_by_reads(tracker: Tracker, reads) -> int:
     """Split tracks where confident reads switch team.
 
     Confident reads of each track are grouped into runs of the same team, in time order.
-    Only runs of 2+ reads count, so one stray read never splits a track. Wherever a counting
+    Only runs spanning 2+ read bins (>= 0.5 s apart) count, so one stray read -- or one
+    misread seen in back-to-back 5 fps frames -- never splits a track. Wherever a counting
     run names a different team than the previous counting run, the track is cut at the
     run's first read, and each piece keeps only its own reads.
     """
@@ -221,7 +237,7 @@ def split_by_reads(tracker: Tracker, reads) -> int:
                 runs[-1][1].append(r)
             else:
                 runs.append((r["team"], [r]))
-        solid = [run for run in runs if len(run[1]) >= 2]
+        solid = [run for run in runs if len({r["frame"] // OCR_EVERY for r in run[1]}) >= 2]
         cuts = [run[1][0]["frame"] for prev, run in zip(solid, solid[1:]) if run[0] != prev[0]]
 
         piece = tracker.tracks[tid]
@@ -448,7 +464,7 @@ def assign_teams(tracks, reads, teams, alliance_of):
     unread track, which elimination can then name -- so they repeat until nothing changes.
     """
     evidence = defaultdict(lambda: np.zeros(len(teams)))
-    for r in reads:
+    for r in per_bin(reads):
         if r["track"] not in tracks:
             continue  # e.g. a track dropped as off-field when an old run is relabelled
         lp = np.asarray(r["logp"])

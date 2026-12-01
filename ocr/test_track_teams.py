@@ -71,6 +71,14 @@ class Tracking(unittest.TestCase):
         reads = [read(0, f, "1111") for f in (0, 5, 15, 20)] + [read(0, 10, "2222")]
         self.assertEqual(tt.split_by_reads(tr, reads), 0)
 
+    def test_back_to_back_misreads_do_not_split(self):
+        # At 5 fps, one misread seen in frames 20 and 22 is the same glimpse, not a run.
+        tr = tt.Tracker()
+        tr.tracks[0] = track(0, "red", range(0, 41), (100, 100))
+        tr._next = 1
+        reads = [read(0, f, "1111") for f in (0, 5, 10)] + [read(0, f, "2222") for f in (20, 22)]
+        self.assertEqual(tt.split_by_reads(tr, reads), 0)
+
     def test_ambiguous_resume_is_cut(self):
         # qm46 71-73.5 s: two hidden blue robots traded identities under the score bar.
         tracks = {0: track(0, "red", list(range(0, 11)) + list(range(20, 30)), (110, 100)),
@@ -177,6 +185,15 @@ class Naming(unittest.TestCase):
                  for t, f in ((1, 10), (2, 30), (3, 50))]
         labels = tt.assign_teams(tracks, reads, TEAMS, ALLIANCE_OF)
         self.assertEqual({tid: lab[0] for tid, lab in labels.items()}, {1: "1111", 2: "1111", 3: "1111"})
+
+    def test_reads_in_one_bin_count_once(self):
+        # Two weak reads 0.2 s apart are one glimpse: they must not add up past MIN_MARGIN.
+        tracks = {1: track(1, "red", range(0, 41), (100, 100))}
+        lp = [-3.0, -4.2, -9.0, -20.0, -20.0, -20.0]
+        reads = [dict(track=1, frame=f, team="1111", per_char=-0.75, logp=lp) for f in (10, 12)]
+        self.assertNotIn(1, tt.assign_teams(tracks, reads, TEAMS, ALLIANCE_OF))
+        reads.append(dict(track=1, frame=30, team="1111", per_char=-0.75, logp=lp))  # a new glimpse
+        self.assertEqual(tt.assign_teams(tracks, reads, TEAMS, ALLIANCE_OF)[1][0], "1111")
 
     def test_conflicting_pieces_do_not_pool(self):
         tracks = {1: track(1, "red", range(0, 21), (100, 100)),
