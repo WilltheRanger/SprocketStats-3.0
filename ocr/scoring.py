@@ -70,11 +70,20 @@ def warp_quad(img, quad):
     return np.ascontiguousarray(np.rot90(out)) if h > 1.5 * w else out
 
 
+# Text detector box threshold: a box is kept if its mean text probability exceeds this.
+# paddlex's default (0.6) is tuned for documents; 8-12 px bumper digits, enlarged 3x from
+# compressed video, often score lower and were dropped before recognition ever saw them.
+# Junk boxes this lets through cost one recognizer call each and rarely survive: they are
+# scored only against the six team numbers and dropped below MIN_LOGP_PER_CHAR.
+DET_BOX_THRESH = 0.45
+
+
 class TeamScorer:
     def __init__(self):
         # Robot crops are small, so cap the long side at 960 rather than shrinking them.
         self.det = TextDetection(model_name="PP-OCRv6_medium_det",
-                                 limit_side_len=960, limit_type="max", **GPU_ENGINE)
+                                 limit_side_len=960, limit_type="max",
+                                 box_thresh=DET_BOX_THRESH, **GPU_ENGINE)
         self.rec = TextRecognition(model_name="PP-OCRv6_medium_rec", **GPU_ENGINE)
 
     def detect(self, crops) -> list[np.ndarray]:

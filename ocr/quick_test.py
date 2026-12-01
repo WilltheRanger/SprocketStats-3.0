@@ -20,14 +20,15 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-# check_model sets the ocr/.cache env vars before paddleocr is imported.
-from check_model import build_ocr
+import cv2
+import numpy as np
+import requests
+import yt_dlp
+from dotenv import load_dotenv
 
-import cv2  # noqa: E402
-import numpy as np  # noqa: E402
-import requests  # noqa: E402
-import yt_dlp  # noqa: E402
-from dotenv import load_dotenv  # noqa: E402
+# build_ocr (torch + PaddleOCR) is imported in main(), not here: track_teams.py imports
+# this module for its TBA and video helpers, and its --relabel mode and the unit tests must
+# run without loading the OCR stack.
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MATCHES_JSON = REPO_ROOT / "better_sampling" / "matches.json"
@@ -243,6 +244,8 @@ def main() -> None:
         video = download(m["videos"][0])
         print(f"  video: {video.name} ({video.stat().st_size / 2**20:.1f} MiB)")
         jobs.append((m["match_key"], video, alliances))
+
+    from check_model import build_ocr  # sets the ocr/.cache env vars before paddleocr loads
 
     ocr = build_ocr()
     for match_key, video, alliances in jobs:
