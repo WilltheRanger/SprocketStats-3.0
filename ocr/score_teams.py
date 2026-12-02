@@ -6,17 +6,22 @@ Answer key: ocr/data/answers/<match_key>.csv with columns t,x,y,team
     team   the robot's team number, or "none" if the dot is not a robot
 
 Make one (needs a saved run from track_teams.py and its video):
-    .venv\\Scripts\\python ocr\\score_teams.py --sheet 2026mabil_qm46 20 50 90 120
-  writes a still per time with every dot numbered, and appends one row per dot to the CSV
-  with the team left blank. Fill the team column in from the stills; leave a row blank
-  to skip it.
+    .venv\\Scripts\\python ocr\\score_teams.py --sheet 2026mabil_qm46 0:150:5
+  writes a still per time (here every 5 s; or list times: 20 50 90) with every dot numbered,
+  and appends one row per dot to the CSV with the team left blank. Fill the team column in
+  from the stills; leave a row blank to skip it. Add a row by hand for a robot with no dot.
+  Rows every few seconds are what let tracking be scored: a swap or break between two
+  rows of the same robot is only seen if both rows exist.
 
 Score every match that has an answer key, or try settings:
     .venv\\Scripts\\python ocr\\score_teams.py
     .venv\\Scripts\\python ocr\\score_teams.py --sweep MIN_MARGIN=1,1.5,2,3,4
 
-Naming is re-run from the saved tracks and reads (no OCR, no video decoding), so a sweep
-is quick. A wrong label is worse than "?": prefer settings with more correct and ~0 wrong.
+Scores per match: team labels (correct / wrong / unnamed / no dot) and tracking (swaps: a
+track jumped onto another robot; breaks: a robot's track restarted). Naming and the cuts
+of ambiguous tracks are re-run from the saved run (no OCR, no video decoding), so a sweep
+is quick -- try AMBIG_DIST or MERGE_MAX_S for tracking. A wrong label is worse than "?",
+and a swap worse than a break: prefer settings with more correct and ~0 wrong and swaps.
 """
 
 import argparse
@@ -26,7 +31,7 @@ import itertools
 import json
 import math
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 
 import cv2
 
@@ -60,43 +65,70 @@ def name(d):
 
 
 def judge(row, tracks, labels, noise, i):
-    """One answer row -> "correct" | "wrong" | "unknown" | "false" (a non-robot named) | "ok"."""
+    """One answer row -> (verdict, label given, track id or None).
+
+    verdict: "correct" | "wrong" | "unnamed" (a dot, no team) | "missed" (no dot at all)
+             | "false" (a non-robot was named) | "ok" (a non-robot left unnamed)
+    """
     x, y = float(row["x"]), float(row["y"])
     near = [(math.hypot(x - t.points[i][0], y - t.points[i][1]), tid)
             for tid, t in tracks.items() if i in t.points and tid not in noise]
     near = [n for n in near if n[0] <= tt.px(tt.DUP_DIST)]
-    got = labels.get(min(near)[1], (None,))[0] if near else None
+    tid = min(near)[1] if near else None
+    got = labels.get(tid, (None,))[0] if tid is not None else None
     truth = row["team"].strip()
     if truth.lower() == "none":
-        return ("false" if got else "ok"), got
+        return ("false" if got else "ok"), got, tid
+    if tid is None:
+        return "missed", got, tid
     if got is None:
-        return "unknown", got
-    return ("correct" if got == truth else "wrong"), got
+        return "unnamed", got, tid
+    return ("correct" if got == truth else "wrong"), got, tid
+
+
+def tracking(matched):
+    """Tracking scores from answer rows matched to tracks: [(t, true team, track id)].
+
+    swaps   a track seen on two different real robots: it jumped from one to the other
+            (counted once per extra robot). The harmful ID switch -- it carries one
+            robot's identity onto another.
+    breaks  a robot's track changing id between answer rows: the track was lost and
+            restarted. Naming can bridge a break; it cannot undo a swap.
+    """
+    robots_of, ids_of = defaultdict(set), defaultdict(list)
+    for t, team, tid in sorted(matched):
+        robots_of[tid].add(team)
+        ids_of[team].append(tid)
+    swaps = sum(len(r) - 1 for r in robots_of.values())
+    breaks = sum(sum(1 for a, b in zip(ids, ids[1:]) if a != b) for ids in ids_of.values())
+    return swaps, breaks
 
 
 def score(runs, answers, verbose=True):
     total = Counter()
     for d in runs:
         tracks, labels, noise = name(d)
-        c = Counter()
+        c, matched = Counter(), []
         for row in answers[d["key"]]:
-            verdict, got = judge(row, tracks, labels, noise, frame_index(d, float(row["t"])))
+            t = float(row["t"])
+            verdict, got, tid = judge(row, tracks, labels, noise, frame_index(d, t))
             c[verdict] += 1
+            if tid is not None and row["team"].strip().lower() != "none":
+                matched.append((t, row["team"].strip(), tid))
             if verbose and verdict in ("wrong", "false"):
-                print(f"    {d['key']} t={float(row['t']):.1f}s ({row['x']},{row['y']}): "
-                      f"is {row['team']}, labelled {got}")
+                print(f"    {d['key']} t={t:.1f}s ({row['x']},{row['y']}): is {row['team']}, labelled {got}")
+        c["swaps"], c["breaks"] = tracking(matched)
         if verbose:
-            robots = c["correct"] + c["wrong"] + c["unknown"]
-            print(f"  {d['key']:<22} {robots:>4} robots: {c['correct']:>4} correct {c['wrong']:>3} wrong "
-                  f"{c['unknown']:>3} unknown | {c['false']} non-robots named")
+            print(f"  {d['key']:<22} {summary(c)}")
         total += c
     return total
 
 
 def summary(c):
-    robots = max(1, c["correct"] + c["wrong"] + c["unknown"])
-    return (f"{c['correct'] / robots:6.1%} correct {c['wrong'] / robots:6.1%} wrong "
-            f"{c['unknown'] / robots:6.1%} unknown  {c['false']:>3} non-robots named")
+    robots = max(1, sum(c[k] for k in ("correct", "wrong", "unnamed", "missed")))
+    return (f"{robots:>4} robot rows: {c['correct'] / robots:6.1%} correct {c['wrong'] / robots:5.1%} wrong "
+            f"{c['unnamed'] / robots:5.1%} unnamed {c['missed'] / robots:5.1%} no dot | "
+            f"{c['swaps']:>2} swaps {c['breaks']:>3} breaks | {c['false']} non-robots named")
 
 
 def read_answers(key):
@@ -134,6 +166,19 @@ def sheet(key, times):
     print(f"Fill in the team column of {path} (a team number, or none if a dot is not a robot).")
 
 
+def parse_times(args):
+    """["20", "50"] or ["0:150:5"] (start:stop:step, stop included) -> seconds."""
+    out = []
+    for a in args:
+        if ":" in a:
+            start, stop, step = (float(v) for v in a.split(":"))
+            n = int(round((stop - start) / step))
+            out += [round(start + k * step, 3) for k in range(n + 1)]
+        else:
+            out.append(float(a))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("matches", nargs="*", help="default: every match with an answer key")
@@ -147,7 +192,7 @@ def main():
         key, *times = args.sheet
         if not times:
             sys.exit("--sheet needs a match key and at least one time in seconds")
-        return sheet(key, [float(t) for t in times])
+        return sheet(key, parse_times(times))
 
     keys = args.matches or sorted(p.stem for p in ANSWERS_DIR.glob("*.csv"))
     if not keys:
@@ -156,7 +201,7 @@ def main():
     answers = {k: read_answers(k) for k in keys}
 
     if not args.sweep:
-        print("  " + summary(score(runs, answers)) + "  (all matches)")
+        print(f"  {'all matches':<22} {summary(score(runs, answers))}")
         return
     setting, _, values = args.sweep.partition("=")
     if not hasattr(tt, setting) or not isinstance(getattr(tt, setting), (int, float)):
