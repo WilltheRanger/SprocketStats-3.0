@@ -14,6 +14,7 @@ Three pieces work together:
 
 Run from the repo root:
     .venv\\Scripts\\python ocr\\track_teams.py [match_key ...]
+    .venv\\Scripts\\python ocr\\track_teams.py --spotter fused [match_key ...]   # hrnet (default), yolo, fused
     .venv\\Scripts\\python ocr\\track_teams.py --relabel <match_key>   # redo naming + video from saved JSON
 Writes ocr/data/track_teams/<match_key>.mp4 (labelled top view), <match_key>.json
 (evidence), a few stills, and crops/ (bumper text crops + labels for fine-tuning the
@@ -966,7 +967,7 @@ def run_match(match_key, video, alliances, spotter, scorer):
     read_splits = split_by_reads(tracker, reads)
     tracks = {tid: t for tid, t in tracker.tracks.items() if len(t.points) >= MIN_TRACK_LEN}
     reads = [r for r in reads if r["track"] in tracks]
-    stats = dict(n_crops=n_crops, jump_splits=tracker.jump_splits, read_splits=read_splits,
+    stats = dict(spotter=getattr(spotter, "name", type(spotter).__name__), n_crops=n_crops, jump_splits=tracker.jump_splits, read_splits=read_splits,
                  minutes=round((time.perf_counter() - start) / 60, 1))
     finish(match_key, video, alliances, tracks, reads, stats)
 
@@ -1088,13 +1089,20 @@ def main() -> None:
     if problem := battery_problem():
         sys.exit(f"Not starting: {problem}")
 
+    kind = "hrnet"
+    if args[:1] == ["--spotter"]:
+        if len(args) < 2:
+            sys.exit("--spotter needs hrnet, yolo or fused")
+        kind, args = args[1], args[2:]
+
     from scoring import TeamScorer
-    from spotter import RobotSpotter
+    from yolo_spotter import make_spotter
 
     keys = args or [m["match_key"] for m in pick_matches()]
     videos = {m["match_key"]: m["videos"] for m in json.loads(MATCHES_JSON.read_text(encoding="utf-8"))}
     session = tba_session()
-    spotter, scorer = RobotSpotter(), TeamScorer()
+    spotter, scorer = make_spotter(kind), TeamScorer()
+    spotter.name = kind
     for key in keys:
         if not videos.get(key):
             sys.exit(f"{key}: no video listed in {MATCHES_JSON}")

@@ -8,11 +8,18 @@ seed and val_frac), so the frames were never trained on. Needs the labelled imag
     .venv\\Scripts\\python ocr\\eval_spotter.py --season 2026    # only 2026 frames
     .venv\\Scripts\\python ocr\\eval_spotter.py --all            # every frame (optimistic: incl. training)
     .venv\\Scripts\\python ocr\\eval_spotter.py --all --audit    # list labels the model strongly disputes
+    .venv\\Scripts\\python ocr\\eval_spotter.py --yolo yolo\\data\\runs\\robot_detection\\weights\\best.pt
 
 Variants:
   old        hrnet/model.py decode_peaks: integer peaks, alliances decoded independently
   new        ocr/spotter.py decode: sub-pixel peaks, one dot per robot across alliances
   new+flip   the same on the average of the frame's and its mirror's heatmaps (what runs now)
+  yolo       (with --yolo) box centres of the 2-class YOLO model; thresh = box confidence
+  fused      (with --yolo) yolo_spotter.fuse of new+flip and YOLO; thresh = what an HRNet dot
+             needs alone (a YOLO box alone needs YOLO_ALONE)
+  Caveat: YOLO has its own split (yolo/config.yaml, its own Label Studio project), so its
+  "held-out" frames may include ones it trained on. Compare on frames neither trained on
+  (e.g. the newest matches), or treat yolo/fused as optimistic.
 
 A detection is correct if it is the same alliance and within --tol of the image diagonal
 (2%, as in training) of a labelled robot, matched one-to-one. Detections on robots labelled
@@ -128,6 +135,7 @@ def main():
     ap.add_argument("--tol", type=float, default=0.02, help="match radius, fraction of image diagonal")
     ap.add_argument("--audit", action="store_true",
                     help="also list labels the model strongly disputes (swapped alliance, missed robot)")
+    ap.add_argument("--yolo", metavar="CKPT", help="also score the 2-class YOLO model, alone and fused")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
@@ -158,6 +166,11 @@ def main():
     ch_of = {c: i for i, c in enumerate(spotter.classes)}
 
     variants = ("old", "new", "new+flip")
+    yolo = None
+    if args.yolo:
+        from yolo_spotter import box_dots, fuse, YoloSpotter
+        yolo = YoloSpotter(args.yolo, device=args.device)
+        variants += ("yolo", "fused")
     tally = {(v, t): [0, 0, 0, [], 0, 0, 0, 0] for v in variants for t in THRESHOLDS}
     disputes = []
     for r, path in frames:
@@ -170,9 +183,17 @@ def main():
         averaged = (plain + flipped) / 2
         if args.audit:
             disputes += audit(path, r, averaged, W, H, spotter, tol)
+        if yolo:
+            boxes = yolo.boxes(img, threshold=min(THRESHOLDS))
+            floor = spotter.to_frame(decode(averaged, min(THRESHOLDS), hm["nms_kernel"], hm["max_instances"]),
+                                     img.shape)
         for t in THRESHOLDS:
             for v in variants:
-                if v == "old":
+                if v in ("yolo", "fused"):
+                    found = (box_dots([b for b in boxes if b[5] >= t]) if v == "yolo"
+                             else fuse(floor, boxes, t))
+                    raw = [(x * iw / W / s, y * ih / H / s, ch_of[a], p) for x, y, a, p in found]
+                elif v == "old":
                     logits = torch.logit(plain[None].clamp(1e-6, 1 - 1e-6))
                     raw = hr.decode_peaks(logits, t, hm["nms_kernel"], hm["max_instances"])[0]
                 else:
