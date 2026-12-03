@@ -10,7 +10,7 @@ score values (useful for validating CV-derived scoring estimates).
 
 ## Inputs
 
-- Match video with audio (the same source used by homography/ and tracking/)
+- Match video with audio (the same source used by homography/ and mtmct/)
 - Optionally: TBA match result (for post-hoc validation of extracted scores)
 
 ## What this extracts
@@ -25,42 +25,59 @@ record `{t_sec, alliance, old_score, new_score, delta}`. The delta tells you
 when a scoring event occurred and approximately how many points it was worth,
 without knowing which robot caused it.
 
-**Penalty events** — score increases that don't correspond to a known scoring
-action (useful as a foul signal for match prediction).
+## run/ — per match
 
-## Pipeline
+`run/__init__.py` lists the order. Each step's module docstring explains its
+method and what was tried before it.
 
-`pipeline/01_audio.py` — detect match phase transitions from audio. Extract
-the audio track, run onset/energy analysis to find the characteristic buzzer
-pattern at match start and end. Output timestamps for each phase boundary.
+- `detect_phases.py` — matches the official FMS audio cues (`data/field_audio/`)
+  against the broadcast audio, anchored on the strongest cue and checked against
+  the year's cue timing (`data/cue_profiles/<year>.json`).
+  Output: `data/<match>_phases.json`.
+- `split_views.py` — finds the 2–3 camera feeds embedded in the frame (the
+  regions whose pixels keep changing). Output: `data/<match>_views.json`, read
+  by `homography/run/detect_tags.py`.
+- `detect_overlay.py` — finds every overlay region that holds a changing number,
+  by behaviour, without deciding what it is. Output: `data/<match>_regions.json`.
+- `read_overlay.py` — reads every region on every settled frame by template
+  search against the digit bank. Output: `data/<match>_regions_timeline.json`.
+- `identify_fields.py` — decides what each region means (scores, clock,
+  counters) and cuts the timeline to the match window. Output: `data/<match>_match.json`.
+- `layouts.py` — hand-measured per-event layout: the field outline, overlay
+  boxes holding printed digits, and boxes where spotter dots are ignored even
+  inside the field. mtmct uses it to decide which
+  robot dots count, ocr to mask digits before reading bumpers.
+- `field_crops.py` — the ink and change tests that run/ and train/ must agree
+  on (digit glyphs and game-piece icons are matched against templates built
+  with the same thresholds).
 
-`pipeline/02_ocr_score.py` — sample frames at regular intervals, crop the
-CG scoreboard region (position varies by broadcast; may need a per-event
-calibration), run OCR to read alliance scores, and emit a score timeline.
-Output: `data/<match>_scores.jsonl` — `{frame, t_sec, blue_score, red_score}`
+## train/ — rebuilding what run/ reads
 
-`pipeline/03_events.py` — merge audio timestamps and score timeline into a
-unified event stream. Align phase boundaries with score-change events to
-produce the final output.
-Output: `data/<match>_events.json` — `{phases: {auto_start, teleop_start, ...},
-score_events: [{t_sec, alliance, delta, cumulative}]}`
+- `harvest_digits.py` → `build_digit_templates.py` — collect real digit glyphs
+  from broadcast video, then fuse them into `data/digit_templates/`.
+- `build_icon_templates.py` — game-piece icon templates from sourced art
+  (`data/icon_templates_src/` → `data/icon_templates/`).
 
-## Viz
+## debug/
 
-`viz/03_events_view.py` — feeds from 03_events output. Timeline plot of both
-alliance scores over the match with phase boundaries marked. Quick visual check
-that the extracted events look reasonable.
+- `test_layouts.py` — per-event layout tests.
+
+`detect_phases.py` and `detect_overlay.py` still take a `--viz` flag that draws
+their own intermediate results.
 
 ## Design notes
 
-- The FRC game buzzer is acoustically distinctive and consistent year to year —
-  a short burst of a specific frequency. Audio detection should be reliable even
-  with crowd noise.
-- CG scoreboard position and font vary by broadcast production team (regional
-  vs. district vs. championship). The crop region will need calibration per
-  event, similar to how homography needs a profile per match.
-- Score OCR is the fragile part — graphics sometimes animate in/out, and digits
-  can be partially occluded during score updates. Aggregate over a small window
-  (±3 frames) and take the most-common reading.
+- Phases come from matching the official FMS audio cues, not from a generic
+  buzzer detector. Plain normalized cross-correlation (NCC) beat GCC-PHAT and
+  ROTH-weighted GCC on the broadcast audio; the sweep is in `detect_phases.py`.
+- Overlay regions are found by behaviour (`detect_overlay.py`), so the
+  scoreboard needs no per-event crop calibration. `layouts.py` is still
+  hand-measured per event, but it covers the field outline, printed-digit boxes
+  and spotter ignore boxes, not the scoreboard.
+- Score reading is the fragile part — graphics animate in and out, and digits
+  can be partly hidden during score updates. `read_overlay.py` reads only
+  settled frames and takes a majority vote over each run of stable frames.
+  Voting suppresses transient errors but not systematic ones: its `agreement`
+  value measures stability, not correctness.
 - Score deltas are alliance-level only (same limitation as TBA data). Attribution
   to individual robots still requires CV-based scoring detection.
