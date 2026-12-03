@@ -20,7 +20,9 @@ Score every match that has an answer key, or try settings:
 Scores per match: team labels (correct / wrong / unnamed / no dot) and tracking (swaps: a
 track jumped onto another robot; breaks: a robot's track restarted). Naming and the cuts
 of ambiguous tracks are re-run from the saved run (no OCR, no video decoding), so a sweep
-is quick -- try AMBIG_DIST or MERGE_MAX_S for tracking. A wrong label is worse than "?",
+is quick. Runs saved since the tracker change also keep every frame's spotter dots, so the
+tracker itself is re-run too: try MOTION=0,1 (old vs new tracker), BEHIND_DIST=0,100,
+GATE_PX, or AMBIG_DIST / MERGE_MAX_S for the cuts after it. A wrong label is worse than "?",
 and a swap worse than a break: prefer settings with more correct and ~0 wrong and swaps.
 """
 
@@ -57,8 +59,12 @@ def frame_index(d, t):
 
 
 def name(d):
-    """Re-run naming on a saved run: (tracks, labels, noise)."""
-    tracks, reads = tt.load_tracks(d), copy.deepcopy(d["reads"])
+    """Re-run tracking (runs that saved their dots) and naming on a saved run:
+    (tracks, labels, noise)."""
+    if d.get("dots"):
+        tracks, reads = tt.retrack(d)
+    else:  # older runs: their tracks as saved; only naming settings can be swept
+        tracks, reads = tt.load_tracks(d), copy.deepcopy(d["reads"])
     w, h = d.get("size") or tt.video_size(d["video"])
     labels, noise, _ = tt.name_tracks(d["key"], d["teams"], tracks, reads, w, h)
     return tracks, labels, noise

@@ -117,6 +117,12 @@ REACQUIRE_DIST = 100      # after missed frames, a dot farther than this from wh
 OLD_GATE_PER_MISS = 35    # the old gate's growth per missed frame; only used to spot would-be jumps
 OTHER_ALLIANCE_PENALTY = 30  # px added to the matching cost when colours disagree
 MAX_MISSES = 20           # frames a track can go unseen and still be picked back up (2 s)
+MOTION = 1.0              # 1: expect a track where its recent motion carries it; 0: where it
+                          # was last seen (the old tracker). Gates are measured from there.
+STOP_GUESS = 1            # 1: also accept a robot where it was last seen (it may have stopped)
+BEHIND_DIST = 100         # a track lost this close to another dot may be behind that robot
+VEL_FRAMES = 5            # frames of recent motion averaged into a track's velocity (0.5 s)
+MAX_COAST_PX = 150        # a hidden robot is expected at most this far from where it was lost
 
 # Power: a run keeps the GPU busy for minutes and drains a laptop battery fast (one run
 # ended in a Windows critical-battery shutdown). Unplugged below this, don't start or go on.
@@ -149,11 +155,12 @@ class Track:
     x: float = 0.0
     y: float = 0.0
     closed: bool = False
+    behind: bool = False  # vanished next to another robot's dot: maybe hidden behind it
     votes: Counter = field(default_factory=Counter)
     points: dict = field(default_factory=dict)  # frame index -> (x, y, alliance the spotter saw)
 
     def add(self, i, x, y, side):
-        self.x, self.y, self.last = x, y, i
+        self.x, self.y, self.last, self.behind = x, y, i, False
         self.votes[side] += 1
         self.points[i] = (x, y, side)
 
@@ -164,9 +171,49 @@ class Track:
     def seconds(self) -> float:
         return (self.last - self.first + 1) / SPOT_FPS
 
+    def velocity(self) -> tuple[float, float]:
+        """px per frame over the last VEL_FRAMES frames; (0, 0) without two recent dots."""
+        ref = None
+        for i in reversed(self.points):
+            if i < self.last - VEL_FRAMES:
+                break
+            if i < self.last:
+                ref = i
+        if ref is None:
+            return 0.0, 0.0
+        x0, y0, _ = self.points[ref]
+        return (self.x - x0) / (self.last - ref), (self.y - y0) / (self.last - ref)
+
+    def predict(self, i, still=False) -> tuple[float, float]:
+        """Where the robot should be at frame i: carried on by its recent motion, by at
+        most MAX_COAST_PX, since a hidden robot can stop or turn. still: where it was last
+        seen (see Tracker.update)."""
+        if still:
+            return self.x, self.y
+        vx, vy = self.velocity()
+        dx, dy = vx * (i - self.last) * MOTION, vy * (i - self.last) * MOTION
+        travel = math.hypot(dx, dy)
+        if travel > px(MAX_COAST_PX):
+            dx, dy = dx * px(MAX_COAST_PX) / travel, dy * px(MAX_COAST_PX) / travel
+        return self.x + dx, self.y + dy
+
 
 class Tracker:
-    """Greedy nearest-neighbour association of spotter dots across frames, without jumps."""
+    """Associates spotter dots across frames into tracks, without jumps.
+
+    Each track has two guesses for where its robot is now: carried on by its recent motion
+    (predict), or stopped where it was last seen; a dot is judged by the nearer. Two robots
+    crossing each keep heading the way they were going, so neither takes the other's dot;
+    two that collide and stop are each found where they stopped; a robot hidden for a
+    moment is picked up where it comes out. Pairs are made closest first (greedy): an
+    all-at-once optimal (Hungarian) pairing was tried and swapped more, as it forces a
+    track onto some dot rather than let it miss a frame.
+
+    Measured on simulated crossings, overtakes, collisions and hidden robots, after
+    split_ambiguous (what naming sees), vs. the old "where it was last seen" alone:
+    swaps -50%, breaks -24%, hidden-robot breaks 215 -> 3; collisions with a bounce-back
+    6 -> 17 swaps (the one case that got worse).
+    """
 
     def __init__(self):
         self.tracks: dict[int, Track] = {}
@@ -184,16 +231,24 @@ class Tracker:
         pairs = []
         for t in active:
             # Seen last frame: normal motion gate. After missed frames: the robot has to
-            # reappear near where it was lost.
+            # reappear near where it was expected.
             gate = px(GATE_PX) if i - t.last == 1 else px(REACQUIRE_DIST)
             side = t.alliance()[0]
+            # A robot that went behind another (its dot vanished next to the other's) may be
+            # crossing it or bouncing off it, and positions can't tell which: it is expected
+            # where it went in, and split_ambiguous cuts the track if that guess matters.
+            ex, ey = t.predict(i, still=t.behind)
             for k, (x, y, cls, _) in enumerate(dots):
-                d = math.hypot(x - t.x, y - t.y)
+                # Two guesses -- kept moving, or stopped -- and the dot is judged by the
+                # nearer. Robots stop dead when they collide: with only the moving guess, two
+                # that stop 40 px apart are each expected past the other, and swap.
+                d = math.hypot(x - ex, y - ey)
+                if STOP_GUESS:
+                    d = min(d, math.hypot(x - t.x, y - t.y))
                 if d <= gate:
                     pairs.append((d + (px(OTHER_ALLIANCE_PENALTY) if cls != side else 0), t.id, k))
-        pairs.sort()
         used_t, used_d, out = set(), set(), []
-        for _, tid, k in pairs:
+        for _, tid, k in sorted(pairs):
             if tid in used_t or k in used_d:
                 continue
             used_t.add(tid)
@@ -201,6 +256,10 @@ class Tracker:
             x, y, cls, _ = dots[k]
             self.tracks[tid].add(i, x, y, cls)
             out.append((tid, dots[k]))
+
+        for t in active:
+            if t.id not in used_t and i - t.last == 1:  # just lost: alone, or behind a robot?
+                t.behind = any(math.hypot(x - t.x, y - t.y) <= px(BEHIND_DIST) for x, y, _, _ in dots)
 
         for k, (x, y, cls, _) in enumerate(dots):
             if k in used_d:
@@ -932,7 +991,7 @@ def run_match(match_key, video, alliances, spotter, scorer):
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     layout = layout_for(match_key)
-    tracker, reads = Tracker(), []
+    tracker, reads, raw = Tracker(), [], {}
     sure = defaultdict(Counter)  # tracker track id -> team -> confident reads so far
     start, n_frames, n_crops = time.perf_counter(), 0, 0
     for i, (t, frame) in enumerate(sample_frames(video, SPOT_FPS)):
@@ -943,6 +1002,7 @@ def run_match(match_key, video, alliances, spotter, scorer):
         if i == 0:
             set_resolution(h)
         dots = [d for d in spotter(frame) if layout.keeps(d[0], d[1], w, h)]
+        raw[i] = [[round(x, 1), round(y, 1), side, round(p, 3)] for x, y, side, p in dots]
         tracked = tracker.update(i, dots)
         # Robots already read confidently stay at 2 fps (enough to catch a track swapping
         # robots); the rest are read at 5 fps until they are.
@@ -969,7 +1029,7 @@ def run_match(match_key, video, alliances, spotter, scorer):
     reads = [r for r in reads if r["track"] in tracks]
     stats = dict(spotter=getattr(spotter, "name", type(spotter).__name__), n_crops=n_crops, jump_splits=tracker.jump_splits, read_splits=read_splits,
                  minutes=round((time.perf_counter() - start) / 60, 1))
-    finish(match_key, video, alliances, tracks, reads, stats)
+    finish(match_key, video, alliances, tracks, reads, stats, dots=raw)
 
 
 def training_crops(reads, labels) -> list[tuple[str, str]]:
@@ -1020,7 +1080,7 @@ def name_tracks(match_key, alliances, tracks, reads, w, h):
     return labels, noise, n_cuts
 
 
-def finish(match_key, video, alliances, tracks, reads, stats, offset=0, limit=None):
+def finish(match_key, video, alliances, tracks, reads, stats, offset=0, limit=None, dots=None):
     """Name the tracks, drop spotter noise, render the video, save evidence, print the summary."""
     teams = alliances["red"] + alliances["blue"]
     alliance_of = {t: side for side, ts in alliances.items() for t in ts}
@@ -1042,6 +1102,9 @@ def finish(match_key, video, alliances, tracks, reads, stats, offset=0, limit=No
         "stats": stats,
         "labels": {str(tid): list(lab) for tid, lab in labels.items()},
         "noise": sorted(noise),
+        # Every frame's spotter dots, so the tracker can be re-run with other settings
+        # (retrack; score_teams.py --sweep MOTION=0,1) without the video or the models.
+        "dots": dots,
         "tracks": {str(tid): dict(first=t.first, last=t.last, points=len(t.points),
                                   alliance=t.alliance()[0], share=round(t.alliance()[1], 2),
                                   xy={i: [round(x), round(y), s] for i, (x, y, s) in t.points.items()})
@@ -1076,7 +1139,32 @@ def relabel(match_key):
     stats = d.get("stats", {})
     offset = d.get("offset", 0)
     limit = stats.pop("n_frames", None)  # keep the original run's length (partial runs too)
-    finish(match_key, video, d["teams"], tracks, d["reads"], stats, offset, limit)
+    reads = d["reads"]
+    if d.get("dots"):  # re-track too, so tracker settings changed since the run apply
+        tracks, reads = retrack(d)
+    finish(match_key, video, d["teams"], tracks, reads, stats, offset, limit, dots=d.get("dots"))
+
+
+def retrack(d):
+    """Re-run the tracker on a saved run's spotter dots: (tracks, reads) as run_match hands
+    them to finish. Each read moves to the new track holding the dot it was read at."""
+    set_resolution((d.get("size") or video_size(d["video"]))[1])
+    tracker = Tracker()
+    for i, dots in sorted((int(k), v) for k, v in d["dots"].items()):
+        tracker.update(i, [tuple(dot) for dot in dots])
+    at = defaultdict(list)  # frame -> [(x, y, new track id)]
+    for tid, t in tracker.tracks.items():
+        for i, (x, y, _) in t.points.items():
+            at[i].append((x, y, tid))
+    reads = []
+    for r in d["reads"]:
+        old = d["tracks"].get(str(r["track"]), {}).get("xy", {}).get(str(r["frame"]))
+        near = [(math.hypot(x - old[0], y - old[1]), tid) for x, y, tid in at[r["frame"]]] if old else []
+        if near and min(near)[0] <= 2:  # saved positions are rounded to the pixel
+            reads.append({**r, "track": min(near)[1]})
+    split_by_reads(tracker, reads)
+    tracks = {tid: t for tid, t in tracker.tracks.items() if len(t.points) >= MIN_TRACK_LEN}
+    return tracks, [r for r in reads if r["track"] in tracks]
 
 
 def main() -> None:
