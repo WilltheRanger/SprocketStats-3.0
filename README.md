@@ -23,8 +23,10 @@ where some manual setup per match is fine.
 ### The big picture
 
 Two halves run today. One works out the camera and the match clock, the other
-follows the robots and names them. The rest of the pipeline is approved design
-that hasn't been built yet.
+follows the robots and names them. Everything inside the dotted box is approved
+design that hasn't been built yet.
+
+![The big picture: better_sampling feeds two halves, the camera and the clock (broadcast, homography) and the robots (hrnet, mtmct, ocr, yolo); the dotted box is designed but not built; match_prediction is separate](docs/start_here/1_big_picture.png)
 
 ### How every module is laid out
 
@@ -32,22 +34,30 @@ Each module folder is split the same way, and imports only flow toward `run/`.
 That keeps the per-match code free of training and plotting code, so those can
 change without breaking a match run.
 
+![Module layout: train, run, debug and data folders; only run may be imported by other modules; code goes to GitHub, data folders to Hugging Face](docs/start_here/2_module_layout.png)
+
 ### Reading the broadcast (`broadcast/`)
 
 A broadcast frame packs two or three camera feeds and a scoreboard into one
 picture. `broadcast/` pulls them apart, reads the scoreboard, and listens to the
 audio for the field's official sounds.
 
+![A broadcast frame: camera feeds found by split_views.py, the scoreboard read by detect_overlay, read_overlay and identify_fields, and field sounds found by detect_phases.py](docs/start_here/3_broadcast.png)
+
 ### Finding the camera (`homography/`)
 
 To turn a pixel into a real spot on the field, we need to know exactly where the
 camera is and how zoomed in it is. The AprilTags around the field give that away.
+
+![detect_tags.py finds the AprilTags in each view; solve_pose.py fits the camera's zoom and position so a pixel maps to a spot on the field](docs/start_here/4_homography.png)
 
 ### Two models, two jobs (`hrnet/` and `yolo/`)
 
 The dot is the only thing that gives an accurate floor position, but it vanishes
 whenever the bumper is blocked. A box around the whole robot survives that, which
 makes it better for keeping track of who is who.
+
+![The dot from hrnet gives the exact floor position but disappears when the bumper is hidden; the box from yolo covers the whole robot and survives](docs/start_here/5_dot_and_box.png)
 
 ### Following and naming each robot (`mtmct/` and `ocr/`)
 
@@ -56,10 +66,14 @@ tracks instead of guessing. An extra cut costs little, because naming can give
 both pieces the same team. A missed swap would name a whole track after the wrong
 robot.
 
+![Spot, track, read, cut, name: two robots' tracks are cut where they could have swapped, and each piece is named by scoring the three candidate teams against its bumper reads](docs/start_here/6_track_and_name.png)
+
 ### How the dot model learns (`hrnet/` training loop)
 
 HRNet is trained with an active-learning loop: after the first round, people fix
 the model's guesses in Label Studio instead of placing every dot by hand.
+
+![The training loop: Label Studio, pull_dataset.py, train.py, prelabel.py, and back to Label Studio](docs/start_here/7_training_loop.png)
 
 ### Getting started
 
