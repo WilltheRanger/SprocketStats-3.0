@@ -26,7 +26,44 @@ Two halves run today. One works out the camera and the match clock, the other
 follows the robots and names them. Everything inside the dotted box is approved
 design that hasn't been built yet.
 
-![The big picture: better_sampling feeds two halves, the camera and the clock (broadcast, homography) and the robots (hrnet, mtmct, ocr, yolo); the dotted box is designed but not built; match_prediction is separate](docs/start_here/1_big_picture.png)
+```mermaid
+flowchart TB
+    BS["<b>better_sampling/</b><br/>Downloads the match video from YouTube and gets the six teams in it (three red, three blue) from The Blue Alliance (TBA)."]
+    subgraph CAM["The camera and the clock"]
+        direction TB
+        BC["<b>broadcast/</b><br/>Reads the TV feed itself: match phases from the field sounds, where each camera feed sits in the frame, and the numbers on the scoreboard."]
+        HO["<b>homography/</b><br/>Finds the AprilTags around the field and works out where the camera is, so any pixel can be turned into a spot on the field."]
+        BC --> HO
+    end
+    subgraph ROB["The robots"]
+        direction TB
+        HR["<b>hrnet/</b><br/>Puts one dot under every robot, red or blue, 10 times a second."]
+        MT["<b>mtmct/</b><br/>Links the dots frame to frame into one track per robot."]
+        OC["<b>ocr/</b><br/>Reads bumper numbers and names each track with its team."]
+        YO["<b>yolo/</b><br/>robot boxes, not used yet"]
+        HR --> MT <--> OC
+    end
+    CO["Phase times, a score and clock timeline, and the camera pose.<br/><code>broadcast/data/</code> <code>homography/data/</code>"]
+    RO["Every robot's path with its team number (still in image pixels).<br/><code>mtmct/data/tracks/&lt;match&gt;.json</code>"]
+    TODO["<b>Not built yet</b>: the approved design for what comes next<br/>• Tracks on the field in meters, using the camera pose<br/>• Scoring: which robot scored what<br/>• Analytics: cycle times, autos, defense, heatmaps<br/>• <b>hmm/</b>: learn what robots do from their tracks"]
+    MP["<b>match_prediction/</b><br/>A separate pipeline that predicts match results from Statbotics, TBA and scouting data. Built to take SprocketStats data later."]
+    BS --> CAM
+    BS --> ROB
+    CAM --> CO
+    ROB --> RO
+    CO -.-> TODO
+    RO -.-> TODO
+    TODO -.-> MP
+    classDef out fill:#fff4cc,stroke:#d4a106,color:#1f2328
+    classDef trained stroke-dasharray: 6 4
+    classDef todo fill:#f6f8fa,stroke:#8c959f,stroke-dasharray: 2 3,color:#59636e
+    class CO,RO out
+    class YO trained
+    class TODO todo
+```
+
+Solid box: runs today. Dashed: trained, not plugged in. Dotted: design only, not
+built. Yellow: what it saves.
 
 ### How every module is laid out
 
@@ -34,7 +71,30 @@ Each module folder is split the same way, and imports only flow toward `run/`.
 That keeps the per-match code free of training and plotting code, so those can
 change without breaking a match run.
 
-![Module layout: train, run, debug and data folders; only run may be imported by other modules; code goes to GitHub, data folders to Hugging Face](docs/start_here/2_module_layout.png)
+Every module folder (`ocr/` shown) has the same four parts:
+
+| Folder | What's in it |
+|---|---|
+| `train/` | Builds what `run/` loads: model checkpoints, templates, field layouts. Run once in a while. |
+| **`run/`** | **The steps that run on every match. The only part other modules may import.** |
+| `debug/` | Viewers, probes and tests. |
+| `data/` | Big files: checkpoints, templates, match outputs. Synced to Hugging Face, not git. |
+
+Who can import what:
+
+```mermaid
+flowchart TB
+    TRAIN["<b>train/</b>"] -- imports --> RUN
+    DEBUG["<b>debug/</b>"] -- imports --> RUN
+    RUN["<b>run/</b>"] -. never .-x TRAIN
+    OTHER["another module, like <code>mtmct/</code>"] -- "only through ocr.run" --> RUN
+    classDef run fill:#fff4cc,stroke:#d4a106,color:#1f2328
+    class RUN run
+    linkStyle 2 stroke:#d1453b,color:#d1453b
+```
+
+Code goes to GitHub with normal git. `data/` folders go to Hugging Face with
+`hf_sync.py`.
 
 ### Reading the broadcast (`broadcast/`)
 
@@ -42,14 +102,14 @@ A broadcast frame packs two or three camera feeds and a scoreboard into one
 picture. `broadcast/` pulls them apart, reads the scoreboard, and listens to the
 audio for the field's official sounds.
 
-![A broadcast frame: camera feeds found by split_views.py, the scoreboard read by detect_overlay, read_overlay and identify_fields, and field sounds found by detect_phases.py](docs/start_here/3_broadcast.png)
+![A broadcast frame: camera feeds found by split_views.py, the scoreboard read by detect_overlay, read_overlay and identify_fields, and field sounds found by detect_phases.py](docs/start_here/broadcast.svg)
 
 ### Finding the camera (`homography/`)
 
 To turn a pixel into a real spot on the field, we need to know exactly where the
 camera is and how zoomed in it is. The AprilTags around the field give that away.
 
-![detect_tags.py finds the AprilTags in each view; solve_pose.py fits the camera's zoom and position so a pixel maps to a spot on the field](docs/start_here/4_homography.png)
+![detect_tags.py finds the AprilTags in each view; solve_pose.py fits the camera's zoom and position so a pixel maps to a spot on the field](docs/start_here/homography.svg)
 
 ### Two models, two jobs (`hrnet/` and `yolo/`)
 
@@ -57,7 +117,7 @@ The dot is the only thing that gives an accurate floor position, but it vanishes
 whenever the bumper is blocked. A box around the whole robot survives that, which
 makes it better for keeping track of who is who.
 
-![The dot from hrnet gives the exact floor position but disappears when the bumper is hidden; the box from yolo covers the whole robot and survives](docs/start_here/5_dot_and_box.png)
+![The dot from hrnet gives the exact floor position but disappears when the bumper is hidden; the box from yolo covers the whole robot and survives](docs/start_here/dot_and_box.svg)
 
 ### Following and naming each robot (`mtmct/` and `ocr/`)
 
@@ -66,14 +126,23 @@ tracks instead of guessing. An extra cut costs little, because naming can give
 both pieces the same team. A missed swap would name a whole track after the wrong
 robot.
 
-![Spot, track, read, cut, name: two robots' tracks are cut where they could have swapped, and each piece is named by scoring the three candidate teams against its bumper reads](docs/start_here/6_track_and_name.png)
+![Spot, track, read, cut, name: two robots' tracks are cut where they could have swapped, and each piece is named by scoring the three candidate teams against its bumper reads](docs/start_here/track_and_name.svg)
 
 ### How the dot model learns (`hrnet/` training loop)
 
 HRNet is trained with an active-learning loop: after the first round, people fix
 the model's guesses in Label Studio instead of placing every dot by hand.
 
-![The training loop: Label Studio, pull_dataset.py, train.py, prelabel.py, and back to Label Studio](docs/start_here/7_training_loop.png)
+```mermaid
+flowchart LR
+    LS["<b>1 Label Studio</b><br/>People click a dot under each robot, red or blue."]
+    PD["<b>2 pull_dataset.py</b><br/>Downloads the labels, plus the images from Cloudflare R2 (150 GB)."]
+    TR["<b>3 train.py</b><br/>Trains HRNet, then tests it on a whole season it never saw.<br/>Saves <code>hrnet/data/checkpoints/best.pt</code>"]
+    PL["<b>4 prelabel.py</b><br/>Puts the model's guesses into Label Studio for people to fix."]
+    LS --> PD --> TR --> PL --> LS
+```
+
+Every round the model gets better, so fixing its guesses gets faster.
 
 ### Getting started
 
