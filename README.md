@@ -8,6 +8,96 @@ Extract per-robot quantitative data from FRC match video, automatically.
 
 ---
 
+## Start here: how SprocketStats 3.0 works
+
+SprocketStats watches FRC match video and pulls out data on every robot
+automatically. This section is a map of the repo: what each folder does, how the
+pieces connect, and how to get it running. The numbered sections after it are the
+full design. Code:
+[github.com/markwu123454/SprocketStats-3.0](https://github.com/markwu123454/SprocketStats-3.0)
+
+**Two programs share this code.** Program A reads official broadcast video with no
+manual work. Program B takes our own hand-filmed video from one or more angles,
+where some manual setup per match is fine.
+
+### The big picture
+
+Two halves run today. One works out the camera and the match clock, the other
+follows the robots and names them. The rest of the pipeline is approved design
+that hasn't been built yet.
+
+### How every module is laid out
+
+Each module folder is split the same way, and imports only flow toward `run/`.
+That keeps the per-match code free of training and plotting code, so those can
+change without breaking a match run.
+
+### Reading the broadcast (`broadcast/`)
+
+A broadcast frame packs two or three camera feeds and a scoreboard into one
+picture. `broadcast/` pulls them apart, reads the scoreboard, and listens to the
+audio for the field's official sounds.
+
+### Finding the camera (`homography/`)
+
+To turn a pixel into a real spot on the field, we need to know exactly where the
+camera is and how zoomed in it is. The AprilTags around the field give that away.
+
+### Two models, two jobs (`hrnet/` and `yolo/`)
+
+The dot is the only thing that gives an accurate floor position, but it vanishes
+whenever the bumper is blocked. A box around the whole robot survives that, which
+makes it better for keeping track of who is who.
+
+### Following and naming each robot (`mtmct/` and `ocr/`)
+
+When the tracker isn't sure two robots stayed on their own tracks, it cuts the
+tracks instead of guessing. An extra cut costs little, because naming can give
+both pieces the same team. A missed swap would name a whole track after the wrong
+robot.
+
+### How the dot model learns (`hrnet/` training loop)
+
+HRNet is trained with an active-learning loop: after the first round, people fix
+the model's guesses in Label Studio instead of placing every dot by hand.
+
+### Getting started
+
+1. Clone the repo, install [uv](https://docs.astral.sh/uv/), then run `uv sync`
+   from the repo root. It builds `.venv` with every module installed.
+2. Put your `TBA_API_KEY` in a `.env` file at the repo root.
+3. Log in to Hugging Face once with `.venv\Scripts\hf auth login`, then run
+   `python hf_sync.py pull` to download the models and templates.
+4. Track a match: `python -m mtmct.run.track_robots <match_key>`
+5. Watch the result as a labelled video: `python -m mtmct.debug.render_tracks <match_key>`
+
+### House rules
+
+- Add a package with `uv add --group <module> <package>`. A plain `uv pip install`
+  gets wiped by the next `uv sync`.
+- Split data by season or by match, never by frame. Frames next to each other are
+  near copies, so a frame split leaks test answers into training.
+- Files on Hugging Face never change silently. Replacing one takes `--override`,
+  because other people may already be building on it.
+- `README.md` holds the approved design. `IDEAS.md` is unapproved. Ask before
+  building toward anything that isn't built yet.
+
+### Words you'll hear
+
+| Term | Meaning |
+|---|---|
+| **TBA** | The Blue Alliance: match schedules, teams and results for every FRC event. |
+| **Alliance** | The three robots on one side of a match, red or blue. |
+| **Bumper** | The padded frame around a robot, printed with its team number. |
+| **AprilTag** | Printed black and white square codes placed around the field. |
+| **Keypoint, heatmap** | A keypoint is one point the model predicts. The heatmap is its map of where points might be, with a peak at each one. |
+| **Pose, homography** | Pose is where the camera sits and points. The homography is the math that turns a pixel into a field position. |
+| **Track** | One robot's chain of positions over time. |
+| **Auto, teleop, endgame** | Match phases: robots drive themselves, then drivers take over, then the final stretch. |
+| **Statbotics** | A site that rates teams with EPA, an estimate of the points each team adds. |
+
+---
+
 ## 1. Two programs, one engine
 
 **Program A — Broadcast ingest.**
